@@ -24,7 +24,7 @@ fn path(url: &str) -> &str {
 }
 
 /// Time in ms to download the page, following redirects. HTTP 4xx/5xx is an error.
-/// Covers the HTML only; `--lighthouse` covers the whole page.
+/// Covers the HTML only; `--fast` and `--lighthouse` load the whole page.
 fn load_time(url: &str) -> Result<f64, Box<dyn Error>> {
     let out = Command::new("curl")
         .args(["-gfsSL", "--compressed", "--max-time", "60", "-o", "/dev/null"])
@@ -36,7 +36,7 @@ fn load_time(url: &str) -> Result<f64, Box<dyn Error>> {
     Ok(String::from_utf8(out.stdout)?.parse::<f64>()? * 1000.0)
 }
 
-/// One headless Chrome shared by every Lighthouse run; closed when dropped.
+/// One headless Chrome shared by every browser run; closed when dropped.
 struct Chrome {
     process: Child,
     profile: PathBuf,
@@ -93,6 +93,17 @@ fn lighthouse_lcp(url: &str, chrome: &Chrome) -> Result<f64, Box<dyn Error>> {
     parse_lcp(&out.stdout)
 }
 
+/// Largest Contentful Paint in ms as Chrome saw it, without Lighthouse's throttling.
+fn fast_lcp(url: &str, chrome: &Chrome) -> Result<f64, Box<dyn Error>> {
+    let out = Command::new("node")
+        .args(["-e", include_str!("fast_lcp.js"), &chrome.port, url])
+        .output()?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().into());
+    }
+    Ok(String::from_utf8(out.stdout)?.trim().parse()?)
+}
+
 fn parse_lcp(report: &[u8]) -> Result<f64, Box<dyn Error>> {
     let report: serde_json::Value = serde_json::from_slice(report)?;
     report["audits"]["largest-contentful-paint"]["numericValue"]
@@ -100,9 +111,10 @@ fn parse_lcp(report: &[u8]) -> Result<f64, Box<dyn Error>> {
         .ok_or_else(|| format!("no LCP in report: {}", report["runtimeError"]).into())
 }
 
+type Measure = dyn Fn(&str) -> Result<f64, Box<dyn Error>>;
+
 /// Median of `runs` per URL, alternating so load on the machine affects both sites equally.
-fn compare(a: &str, b: &str, chrome: Option<&Chrome>, runs: usize) -> [Option<f64>; 2] {
-    let measure = |url| chrome.map_or_else(|| load_time(url), |c| lighthouse_lcp(url, c));
+fn compare(a: &str, b: &str, measure: &Measure, runs: usize) -> [Option<f64>; 2] {
     let urls = [a, b];
     // Untimed first request: a cold cache would otherwise swamp the real difference.
     let ok = urls.map(|u| load_time(u).inspect_err(|e| eprintln!("{u}: {e}")).is_ok());
@@ -136,23 +148,31 @@ fn row(label: &str, a: Option<f64>, b: Option<f64>) -> String {
     format!("| {label} | {} | {} | {diff} | {percent} |\n", ms(a), ms(b))
 }
 
-fn parse_args(mut args: impl Iterator<Item = String>) -> Result<(bool, usize), String> {
-    let usage = "usage: compare-tool [--lighthouse] [--runs N]   (N is 1 or more, default 1)";
-    let (mut lighthouse, mut runs) = (false, 1);
+#[derive(Debug, PartialEq)]
+enum Mode {
+    Html,
+    Fast,
+    Lighthouse,
+}
+
+fn parse_args(mut args: impl Iterator<Item = String>) -> Result<(Mode, usize), String> {
+    let usage = "usage: compare-tool [--fast | --lighthouse] [--runs N]   (N is 1 or more, default 1)";
+    let (mut mode, mut runs) = (Mode::Html, 1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--lighthouse" => lighthouse = true,
+            "--fast" => mode = Mode::Fast,
+            "--lighthouse" => mode = Mode::Lighthouse,
             "--runs" => {
                 runs = args.next().and_then(|n| n.parse().ok()).filter(|&n| n > 0).ok_or(usage)?
             }
             _ => return Err(usage.into()),
         }
     }
-    Ok((lighthouse, runs))
+    Ok((mode, runs))
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let (lighthouse, runs) = parse_args(env::args().skip(1))?;
+    let (mode, runs) = parse_args(env::args().skip(1))?;
     let read = |file| fs::read_to_string(file).map_err(|e| format!("{file}: {e}"));
     let (text_a, text_b) = (read("sitea.md")?, read("siteb.md")?);
     let (urls_a, urls_b) = (parse_urls(&text_a), parse_urls(&text_b));
@@ -165,7 +185,19 @@ fn main() -> Result<(), Box<dyn Error>> {
         .into());
     }
 
-    let chrome = if lighthouse { Some(Chrome::start()?) } else { None };
+    let measure: Box<Measure> = match mode {
+        Mode::Html => Box::new(load_time),
+        Mode::Fast => {
+            let chrome = Chrome::start()?;
+            // Untimed: Chrome's very first page load is slow and would count against site a.
+            let _ = fast_lcp(urls_a[0], &chrome);
+            Box::new(move |url| fast_lcp(url, &chrome))
+        }
+        Mode::Lighthouse => {
+            let chrome = Chrome::start()?;
+            Box::new(move |url| lighthouse_lcp(url, &chrome))
+        }
+    };
     let mut table = String::from(
         "| url | site a | site b | difference | percentage |\n|---|---|---|---|---|\n",
     );
@@ -176,7 +208,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         } else {
             format!("{} → {}", path(a), path(b))
         };
-        let [time_a, time_b] = compare(a, b, chrome.as_ref(), runs);
+        let [time_a, time_b] = compare(a, b, &measure, runs);
         let line = row(&label, time_a, time_b);
         print!("{line}");
         table += &line;
@@ -208,9 +240,9 @@ mod tests {
     #[test]
     fn parses_args() {
         let parse = |s: &str| parse_args(s.split_whitespace().map(String::from));
-        assert_eq!(parse(""), Ok((false, 1)));
-        assert_eq!(parse("--lighthouse"), Ok((true, 1)));
-        assert_eq!(parse("--runs 5 --lighthouse"), Ok((true, 5)));
+        assert_eq!(parse(""), Ok((Mode::Html, 1)));
+        assert_eq!(parse("--fast"), Ok((Mode::Fast, 1)));
+        assert_eq!(parse("--runs 5 --lighthouse"), Ok((Mode::Lighthouse, 5)));
         for bad in ["--runs", "--runs 0", "--runs x", "--bogus"] {
             assert!(parse(bad).is_err(), "{bad}");
         }
