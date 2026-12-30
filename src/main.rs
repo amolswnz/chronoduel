@@ -155,17 +155,27 @@ fn row(label: &str, a: Option<f64>, b: Option<f64>) -> String {
 
 /// One row of the network stats, in the units Chrome DevTools uses.
 fn stats_row(label: &str, site: &str, stats: &[f64]) -> String {
-    let time = |ms: f64| {
-        if ms < 1000.0 { format!("{ms:.0} ms") } else { format!("{:.2} s", ms / 1000.0) }
-    };
-    let size = |bytes: f64| {
-        if bytes < 1e6 { format!("{:.0} kB", bytes / 1e3) } else { format!("{:.1} MB", bytes / 1e6) }
-    };
     let &[requests, transferred, resources, finish, dom_ready, load] = stats else {
         return String::new();
     };
+    // Only the difference row carries signs.
+    let sign = |v: f64| match (site, v < 0.0) {
+        ("difference", false) => "+",
+        ("difference", true) => "-",
+        _ => "",
+    };
+    let time = |v: f64| match v.abs() {
+        ms if ms < 1000.0 => format!("{}{ms:.0} ms", sign(v)),
+        ms => format!("{}{:.2} s", sign(v), ms / 1000.0),
+    };
+    let size = |v: f64| match v.abs() {
+        bytes if bytes < 1e6 => format!("{}{:.0} kB", sign(v), bytes / 1e3),
+        bytes => format!("{}{:.1} MB", sign(v), bytes / 1e6),
+    };
     format!(
-        "| {label} | {site} | {requests:.0} | {} | {} | {} | {} | {} |\n",
+        "| {label} | {site} | {}{:.0} | {} | {} | {} | {} | {} |\n",
+        sign(requests),
+        requests.abs(),
         size(transferred),
         size(resources),
         time(finish),
@@ -306,6 +316,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                 stats += &stats_row(&label, site, &values[1..]);
             }
         }
+        if values_a.len() > 1 && values_b.len() > 1 {
+            let diff: Vec<f64> = values_a.iter().zip(&values_b).map(|(a, b)| b - a).collect();
+            stats += &stats_row(&label, "difference", &diff[1..]);
+        }
         fs::write("results.md", format!("{table}\n{stats}").trim_end().to_owned() + "\n")?;
         fs::write("results.html", to_html(&table, &stats, first_a, first_b))?;
     }
@@ -368,6 +382,10 @@ mod tests {
         assert_eq!(
             stats_row("/x", "a", &[34.0, 342_000.0, 4_800_000.0, 1490.0, 387.0, 429.0]),
             "| /x | a | 34 | 342 kB | 4.8 MB | 1.49 s | 387 ms | 429 ms |\n"
+        );
+        assert_eq!(
+            stats_row("/x", "difference", &[0.0, -3_600_000.0, 5_000.0, -1490.0, 12.0, -429.0]),
+            "| /x | difference | +0 | -3.6 MB | +5 kB | -1.49 s | +12 ms | -429 ms |\n"
         );
     }
 
