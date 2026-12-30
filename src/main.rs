@@ -56,9 +56,10 @@ fn compare(a: &str, b: &str, lighthouse: bool) -> [Option<f64>; 2] {
     // Untimed first request: a cold cache would otherwise swamp the real difference.
     let ok = urls.map(|u| load_time(u).inspect_err(|e| eprintln!("{u}: {e}")).is_ok());
     let mut times = [vec![], vec![]];
-    for _ in 0..runs {
+    for run in 1..=runs {
         for i in 0..2 {
             if ok[i] {
+                eprintln!("run {run}/{runs} {}", urls[i]);
                 times[i].extend(measure(urls[i]).inspect_err(|e| eprintln!("{}: {e}", urls[i])));
             }
         }
@@ -116,8 +117,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         let line = row(&label, time_a, time_b);
         print!("{line}");
         table += &line;
+        // Saved after every page so an interrupted run keeps its rows.
+        fs::write("results.md", &table)?;
     }
-    fs::write("results.md", table)?;
     Ok(())
 }
 
