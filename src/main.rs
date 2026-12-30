@@ -25,7 +25,7 @@ fn path(url: &str) -> &str {
 
 /// Time in ms to download the page, following redirects. HTTP 4xx/5xx is an error.
 /// Covers the HTML only; `--fast` and `--lighthouse` load the whole page.
-fn load_time(url: &str) -> Result<f64, Box<dyn Error>> {
+fn load_time(url: &str) -> Result<Vec<f64>, Box<dyn Error>> {
     let out = Command::new("curl")
         .args(["-gfsSL", "--compressed", "--max-time", "60", "-o", "/dev/null"])
         .args(["-w", "%{time_total}", url])
@@ -33,7 +33,7 @@ fn load_time(url: &str) -> Result<f64, Box<dyn Error>> {
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().into());
     }
-    Ok(String::from_utf8(out.stdout)?.parse::<f64>()? * 1000.0)
+    Ok(vec![String::from_utf8(out.stdout)?.parse::<f64>()? * 1000.0])
 }
 
 /// One headless Chrome shared by every browser run; closed when dropped.
@@ -81,7 +81,7 @@ impl Drop for Chrome {
 }
 
 /// Largest Contentful Paint in ms, from Lighthouse's desktop preset in headless Chrome.
-fn lighthouse_lcp(url: &str, chrome: &Chrome) -> Result<f64, Box<dyn Error>> {
+fn lighthouse_lcp(url: &str, chrome: &Chrome) -> Result<Vec<f64>, Box<dyn Error>> {
     let out = Command::new("npx")
         .args(["--yes", "lighthouse@13", url, "--quiet", "--output=json", "--preset=desktop"])
         .args(["--only-audits=largest-contentful-paint", "--disable-full-page-screenshot"])
@@ -90,18 +90,19 @@ fn lighthouse_lcp(url: &str, chrome: &Chrome) -> Result<f64, Box<dyn Error>> {
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().into());
     }
-    parse_lcp(&out.stdout)
+    Ok(vec![parse_lcp(&out.stdout)?])
 }
 
-/// Largest Contentful Paint in ms as Chrome saw it, without Lighthouse's throttling.
-fn fast_lcp(url: &str, chrome: &Chrome) -> Result<f64, Box<dyn Error>> {
+/// Largest Contentful Paint in ms as Chrome saw it, without Lighthouse's throttling,
+/// followed by the DevTools network stats that `stats_row` prints.
+fn fast_lcp(url: &str, chrome: &Chrome) -> Result<Vec<f64>, Box<dyn Error>> {
     let out = Command::new("node")
         .args(["-e", include_str!("fast_lcp.js"), &chrome.port, url])
         .output()?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().into());
     }
-    Ok(String::from_utf8(out.stdout)?.trim().parse()?)
+    Ok(serde_json::from_slice(&out.stdout)?)
 }
 
 fn parse_lcp(report: &[u8]) -> Result<f64, Box<dyn Error>> {
@@ -111,23 +112,27 @@ fn parse_lcp(report: &[u8]) -> Result<f64, Box<dyn Error>> {
         .ok_or_else(|| format!("no LCP in report: {}", report["runtimeError"]).into())
 }
 
-type Measure = dyn Fn(&str) -> Result<f64, Box<dyn Error>>;
+/// The headline time in ms, then any extra stats.
+type Measure = dyn Fn(&str) -> Result<Vec<f64>, Box<dyn Error>>;
 
-/// Median of `runs` per URL, alternating so load on the machine affects both sites equally.
-fn compare(a: &str, b: &str, measure: &Measure, runs: usize) -> [Option<f64>; 2] {
+/// Median of each value over `runs` per URL (empty if the page failed), alternating so load on the machine affects both sites equally.
+fn compare(a: &str, b: &str, measure: &Measure, runs: usize) -> [Vec<f64>; 2] {
     let urls = [a, b];
     // Untimed first request: a cold cache would otherwise swamp the real difference.
     let ok = urls.map(|u| load_time(u).inspect_err(|e| eprintln!("{u}: {e}")).is_ok());
-    let mut times = [vec![], vec![]];
+    let mut samples: [Vec<Vec<f64>>; 2] = [vec![], vec![]];
     for run in 1..=runs {
         for i in 0..2 {
             if ok[i] {
                 eprintln!("run {run}/{runs} {}", urls[i]);
-                times[i].extend(measure(urls[i]).inspect_err(|e| eprintln!("{}: {e}", urls[i])));
+                samples[i].extend(measure(urls[i]).inspect_err(|e| eprintln!("{}: {e}", urls[i])));
             }
         }
     }
-    times.map(median)
+    samples.map(|runs| {
+        let values = runs.first().map_or(0, Vec::len);
+        (0..values).filter_map(|v| median(runs.iter().map(|run| run[v]).collect())).collect()
+    })
 }
 
 fn median(mut times: Vec<f64>) -> Option<f64> {
@@ -148,10 +153,32 @@ fn row(label: &str, a: Option<f64>, b: Option<f64>) -> String {
     format!("| {label} | {} | {} | {diff} | {percent} |\n", ms(a), ms(b))
 }
 
-/// The markdown results table as a standalone page.
-fn to_html(table: &str, url_a: &str, url_b: &str) -> String {
-    let escape = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;");
-    let site = |url: &str| escape(url.strip_suffix(path(url)).unwrap_or(url));
+/// One row of the network stats, in the units Chrome DevTools uses.
+fn stats_row(label: &str, site: &str, stats: &[f64]) -> String {
+    let time = |ms: f64| {
+        if ms < 1000.0 { format!("{ms:.0} ms") } else { format!("{:.2} s", ms / 1000.0) }
+    };
+    let size = |bytes: f64| {
+        if bytes < 1e6 { format!("{:.0} kB", bytes / 1e3) } else { format!("{:.1} MB", bytes / 1e6) }
+    };
+    let &[requests, transferred, resources, finish, dom_ready, load] = stats else {
+        return String::new();
+    };
+    format!(
+        "| {label} | {site} | {requests:.0} | {} | {} | {} | {} | {} |\n",
+        size(transferred),
+        size(resources),
+        time(finish),
+        time(dom_ready),
+        time(load)
+    )
+}
+
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;")
+}
+
+fn html_table(table: &str) -> String {
     let mut rows = String::new();
     for (i, line) in table.lines().enumerate().filter(|(i, _)| *i != 1) {
         rows += "<tr>";
@@ -169,6 +196,17 @@ fn to_html(table: &str, url_a: &str, url_b: &str) -> String {
         }
         rows += "</tr>\n";
     }
+    format!("<table>\n{rows}</table>\n")
+}
+
+/// The markdown results tables as a standalone page.
+fn to_html(table: &str, stats: &str, url_a: &str, url_b: &str) -> String {
+    let site = |url: &str| escape(url.strip_suffix(path(url)).unwrap_or(url));
+    let stats = if stats.is_empty() {
+        String::new()
+    } else {
+        format!("<h2>Network stats</h2>\n{}", html_table(stats))
+    };
     format!(
         "<!DOCTYPE html>
 <html lang=en>
@@ -185,12 +223,11 @@ th:first-child, td:first-child {{ text-align: left }}
 </style>
 <h1>Page load comparison</h1>
 <p>Site a: {}<br>Site b: {}<br>Plus means site b is slower.</p>
-<table>
-{rows}</table>
-</html>
+{}{stats}</html>
 ",
         site(url_a),
-        site(url_b)
+        site(url_b),
+        html_table(table)
     )
 }
 
@@ -248,6 +285,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "| url | site a | site b | difference | percentage |\n|---|---|---|---|---|\n",
     );
     print!("{table}");
+    let mut stats = String::new();
     let (first_a, first_b) = (urls_a[0], urls_b[0]);
     for (a, b) in urls_a.into_iter().zip(urls_b) {
         let label = if path(a) == path(b) {
@@ -255,13 +293,24 @@ fn main() -> Result<(), Box<dyn Error>> {
         } else {
             format!("{} → {}", path(a), path(b))
         };
-        let [time_a, time_b] = compare(a, b, &measure, runs);
-        let line = row(&label, time_a, time_b);
+        let [values_a, values_b] = compare(a, b, &measure, runs);
+        let line = row(&label, values_a.first().copied(), values_b.first().copied());
         print!("{line}");
         table += &line;
         // Saved after every page so an interrupted run keeps its rows.
-        fs::write("results.md", &table)?;
-        fs::write("results.html", to_html(&table, first_a, first_b))?;
+        for (site, values) in [("a", &values_a), ("b", &values_b)] {
+            if values.len() > 1 {
+                if stats.is_empty() {
+                    stats += "| url | site | requests | transferred | resources | finish | DOMContentLoaded | load |\n|---|---|---|---|---|---|---|---|\n";
+                }
+                stats += &stats_row(&label, site, &values[1..]);
+            }
+        }
+        fs::write("results.md", format!("{table}\n{stats}").trim_end().to_owned() + "\n")?;
+        fs::write("results.html", to_html(&table, &stats, first_a, first_b))?;
+    }
+    if !stats.is_empty() {
+        print!("\n{stats}");
     }
     Ok(())
 }
@@ -306,12 +355,20 @@ mod tests {
     #[test]
     fn renders_html() {
         let table = "| url | difference |\n|---|---|\n| /x?a=1&b=<i> | +10ms |\n| /y | -5ms |\n";
-        let html = to_html(table, "https://a.com/x", "https://b.com");
+        let html = to_html(table, "", "https://a.com/x", "https://b.com");
         assert!(html.contains("Site a: https://a.com<br>Site b: https://b.com<br>"));
         assert!(html.contains("<tr><th scope=col>url</th><th scope=col>difference</th></tr>"));
         assert!(html.contains("<td>/x?a=1&amp;b=&lt;i></td><td class=slower>+10ms</td>"));
         assert!(html.contains("<td>/y</td><td class=faster>-5ms</td>"));
         assert!(!html.contains("---"));
+    }
+
+    #[test]
+    fn formats_stats_like_devtools() {
+        assert_eq!(
+            stats_row("/x", "a", &[34.0, 342_000.0, 4_800_000.0, 1490.0, 387.0, 429.0]),
+            "| /x | a | 34 | 342 kB | 4.8 MB | 1.49 s | 387 ms | 429 ms |\n"
+        );
     }
 
     #[test]
