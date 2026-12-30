@@ -16,7 +16,7 @@ fn path(url: &str) -> &str {
 }
 
 /// Time in ms to download the page, following redirects. HTTP 4xx/5xx is an error.
-// shortcut: times the HTML response only, use a headless browser if images/CSS/JS must count.
+/// Covers the HTML only; `--lighthouse` covers the whole page.
 fn load_time(url: &str) -> Result<f64, Box<dyn Error>> {
     let out = Command::new("curl")
         .args(["-gfsSL", "--compressed", "--max-time", "60", "-o", "/dev/null"])
@@ -28,16 +28,38 @@ fn load_time(url: &str) -> Result<f64, Box<dyn Error>> {
     Ok(String::from_utf8(out.stdout)?.parse::<f64>()? * 1000.0)
 }
 
-/// Median of 5 for each URL, alternating so load on the machine affects both sites equally.
-fn compare(a: &str, b: &str) -> [Option<f64>; 2] {
+/// Largest Contentful Paint in ms, from Lighthouse's desktop preset in headless Chrome.
+fn lighthouse_lcp(url: &str) -> Result<f64, Box<dyn Error>> {
+    let out = Command::new("npx")
+        .args(["--yes", "lighthouse@13", url, "--quiet", "--output=json", "--preset=desktop"])
+        .args(["--only-audits=largest-contentful-paint", "--chrome-flags=--headless=new"])
+        .output()?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().into());
+    }
+    parse_lcp(&out.stdout)
+}
+
+fn parse_lcp(report: &[u8]) -> Result<f64, Box<dyn Error>> {
+    let report: serde_json::Value = serde_json::from_slice(report)?;
+    report["audits"]["largest-contentful-paint"]["numericValue"]
+        .as_f64()
+        .ok_or_else(|| format!("no LCP in report: {}", report["runtimeError"]).into())
+}
+
+/// Median of several runs per URL, alternating so load on the machine affects both sites equally.
+fn compare(a: &str, b: &str, lighthouse: bool) -> [Option<f64>; 2] {
+    // Lighthouse takes about 10s a run, so it gets fewer.
+    let (measure, runs): (fn(&str) -> _, _) =
+        if lighthouse { (lighthouse_lcp, 3) } else { (load_time, 5) };
     let urls = [a, b];
     // Untimed first request: a cold cache would otherwise swamp the real difference.
     let ok = urls.map(|u| load_time(u).inspect_err(|e| eprintln!("{u}: {e}")).is_ok());
     let mut times = [vec![], vec![]];
-    for _ in 0..5 {
+    for _ in 0..runs {
         for i in 0..2 {
             if ok[i] {
-                times[i].extend(load_time(urls[i]).inspect_err(|e| eprintln!("{}: {e}", urls[i])));
+                times[i].extend(measure(urls[i]).inspect_err(|e| eprintln!("{}: {e}", urls[i])));
             }
         }
     }
@@ -62,6 +84,12 @@ fn row(label: &str, a: Option<f64>, b: Option<f64>) -> String {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let lighthouse = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [] => false,
+        ["--lighthouse"] => true,
+        _ => return Err("usage: compare-tool [--lighthouse]".into()),
+    };
     let read = |file| fs::read_to_string(file).map_err(|e| format!("{file}: {e}"));
     let (text_a, text_b) = (read("sitea.md")?, read("siteb.md")?);
     let (urls_a, urls_b) = (parse_urls(&text_a), parse_urls(&text_b));
@@ -84,7 +112,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         } else {
             format!("{} → {}", path(a), path(b))
         };
-        let [time_a, time_b] = compare(a, b);
+        let [time_a, time_b] = compare(a, b, lighthouse);
         let line = row(&label, time_a, time_b);
         print!("{line}");
         table += &line;
@@ -109,6 +137,13 @@ mod tests {
     fn median_ignores_outliers() {
         assert_eq!(median(vec![900.0, 20.0, 22.0, 21.0, 19.0]), Some(21.0));
         assert_eq!(median(vec![]), None);
+    }
+
+    #[test]
+    fn reads_lcp_from_report() {
+        let report = br#"{"audits":{"largest-contentful-paint":{"numericValue":725.5}}}"#;
+        assert_eq!(parse_lcp(report).unwrap(), 725.5);
+        assert!(parse_lcp(br#"{"runtimeError":{"code":"NO_FCP"},"audits":{}}"#).is_err());
     }
 
     #[test]
