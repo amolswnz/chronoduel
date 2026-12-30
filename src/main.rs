@@ -191,7 +191,8 @@ fn escape(text: &str) -> String {
 fn html_table(table: &str) -> String {
     let mut rows = String::new();
     for (i, line) in table.lines().enumerate().filter(|(i, _)| *i != 1) {
-        rows += "<tr>";
+        let is_difference = i > 0 && line.contains("| difference |");
+        rows += if is_difference { "<tr class=difference>" } else { "<tr>" };
         for cell in line.trim_matches('|').split('|').map(str::trim) {
             let class = match cell.as_bytes() {
                 [b'+', b'1'..=b'9', ..] => " class=slower",
@@ -226,8 +227,9 @@ fn to_html(table: &str, stats: &str, url_a: &str, url_b: &str) -> String {
 <style>
 body {{ font: 16px system-ui; margin: 2rem }}
 table {{ border-collapse: collapse }}
-th, td {{ padding: .4rem .8rem; border-bottom: 1px solid #ccc; text-align: right }}
-th:first-child, td:first-child {{ text-align: left }}
+th, td {{ padding: .4rem .8rem; border-bottom: 1px solid #ccc; text-align: right; white-space: nowrap }}
+th:first-child, td:first-child {{ text-align: left; white-space: normal }}
+.difference {{ font-weight: bold; background: #e8eef7 }}
 .slower {{ color: #b00020 }}
 .faster {{ color: #00692b }}
 </style>
@@ -375,6 +377,10 @@ mod tests {
         assert!(html.contains("<td>/x?a=1&amp;b=&lt;i></td><td class=slower>+10ms</td>"));
         assert!(html.contains("<td>/y</td><td class=faster>-5ms</td>"));
         assert!(!html.contains("---"));
+
+        let stats = html_table("| url | site |\n|---|---|\n| /x | b |\n| /x | difference |\n");
+        assert!(stats.contains("<tr><td>/x</td><td>b</td></tr>"));
+        assert!(stats.contains("<tr class=difference><td>/x</td><td>difference</td></tr>"));
     }
 
     #[test]
