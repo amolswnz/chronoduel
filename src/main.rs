@@ -148,6 +148,52 @@ fn row(label: &str, a: Option<f64>, b: Option<f64>) -> String {
     format!("| {label} | {} | {} | {diff} | {percent} |\n", ms(a), ms(b))
 }
 
+/// The markdown results table as a standalone page.
+fn to_html(table: &str, url_a: &str, url_b: &str) -> String {
+    let escape = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;");
+    let site = |url: &str| escape(url.strip_suffix(path(url)).unwrap_or(url));
+    let mut rows = String::new();
+    for (i, line) in table.lines().enumerate().filter(|(i, _)| *i != 1) {
+        rows += "<tr>";
+        for cell in line.trim_matches('|').split('|').map(str::trim) {
+            let class = match cell.as_bytes() {
+                [b'+', b'1'..=b'9', ..] => " class=slower",
+                [b'-', b'1'..=b'9', ..] => " class=faster",
+                _ => "",
+            };
+            rows += &if i == 0 {
+                format!("<th scope=col>{}</th>", escape(cell))
+            } else {
+                format!("<td{class}>{}</td>", escape(cell))
+            };
+        }
+        rows += "</tr>\n";
+    }
+    format!(
+        "<!DOCTYPE html>
+<html lang=en>
+<meta charset=utf-8>
+<meta name=viewport content='width=device-width'>
+<title>Page load comparison</title>
+<style>
+body {{ font: 16px system-ui; margin: 2rem }}
+table {{ border-collapse: collapse }}
+th, td {{ padding: .4rem .8rem; border-bottom: 1px solid #ccc; text-align: right }}
+th:first-child, td:first-child {{ text-align: left }}
+.slower {{ color: #b00020 }}
+.faster {{ color: #00692b }}
+</style>
+<h1>Page load comparison</h1>
+<p>Site a: {}<br>Site b: {}<br>Plus means site b is slower.</p>
+<table>
+{rows}</table>
+</html>
+",
+        site(url_a),
+        site(url_b)
+    )
+}
+
 #[derive(Debug, PartialEq)]
 enum Mode {
     Html,
@@ -202,6 +248,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "| url | site a | site b | difference | percentage |\n|---|---|---|---|---|\n",
     );
     print!("{table}");
+    let (first_a, first_b) = (urls_a[0], urls_b[0]);
     for (a, b) in urls_a.into_iter().zip(urls_b) {
         let label = if path(a) == path(b) {
             path(a).to_string()
@@ -214,6 +261,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         table += &line;
         // Saved after every page so an interrupted run keeps its rows.
         fs::write("results.md", &table)?;
+        fs::write("results.html", to_html(&table, first_a, first_b))?;
     }
     Ok(())
 }
@@ -253,6 +301,17 @@ mod tests {
         let report = br#"{"audits":{"largest-contentful-paint":{"numericValue":725.5}}}"#;
         assert_eq!(parse_lcp(report).unwrap(), 725.5);
         assert!(parse_lcp(br#"{"runtimeError":{"code":"NO_FCP"},"audits":{}}"#).is_err());
+    }
+
+    #[test]
+    fn renders_html() {
+        let table = "| url | difference |\n|---|---|\n| /x?a=1&b=<i> | +10ms |\n| /y | -5ms |\n";
+        let html = to_html(table, "https://a.com/x", "https://b.com");
+        assert!(html.contains("Site a: https://a.com<br>Site b: https://b.com<br>"));
+        assert!(html.contains("<tr><th scope=col>url</th><th scope=col>difference</th></tr>"));
+        assert!(html.contains("<td>/x?a=1&amp;b=&lt;i></td><td class=slower>+10ms</td>"));
+        assert!(html.contains("<td>/y</td><td class=faster>-5ms</td>"));
+        assert!(!html.contains("---"));
     }
 
     #[test]
