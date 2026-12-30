@@ -47,11 +47,9 @@ fn parse_lcp(report: &[u8]) -> Result<f64, Box<dyn Error>> {
         .ok_or_else(|| format!("no LCP in report: {}", report["runtimeError"]).into())
 }
 
-/// Median of several runs per URL, alternating so load on the machine affects both sites equally.
-fn compare(a: &str, b: &str, lighthouse: bool) -> [Option<f64>; 2] {
-    // Lighthouse takes about 10s a run, so it gets fewer.
-    let (measure, runs): (fn(&str) -> _, _) =
-        if lighthouse { (lighthouse_lcp, 3) } else { (load_time, 5) };
+/// Median of `runs` per URL, alternating so load on the machine affects both sites equally.
+fn compare(a: &str, b: &str, lighthouse: bool, runs: usize) -> [Option<f64>; 2] {
+    let measure = if lighthouse { lighthouse_lcp } else { load_time };
     let urls = [a, b];
     // Untimed first request: a cold cache would otherwise swamp the real difference.
     let ok = urls.map(|u| load_time(u).inspect_err(|e| eprintln!("{u}: {e}")).is_ok());
@@ -69,7 +67,8 @@ fn compare(a: &str, b: &str, lighthouse: bool) -> [Option<f64>; 2] {
 
 fn median(mut times: Vec<f64>) -> Option<f64> {
     times.sort_by(f64::total_cmp);
-    times.get(times.len() / 2).copied()
+    let upper = times.get(times.len() / 2)?;
+    Some((times[(times.len() - 1) / 2] + upper) / 2.0)
 }
 
 fn row(label: &str, a: Option<f64>, b: Option<f64>) -> String {
@@ -84,13 +83,23 @@ fn row(label: &str, a: Option<f64>, b: Option<f64>) -> String {
     format!("| {label} | {} | {} | {diff} | {percent} |\n", ms(a), ms(b))
 }
 
+fn parse_args(mut args: impl Iterator<Item = String>) -> Result<(bool, usize), String> {
+    let usage = "usage: compare-tool [--lighthouse] [--runs N]   (N is 1 or more, default 1)";
+    let (mut lighthouse, mut runs) = (false, 1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--lighthouse" => lighthouse = true,
+            "--runs" => {
+                runs = args.next().and_then(|n| n.parse().ok()).filter(|&n| n > 0).ok_or(usage)?
+            }
+            _ => return Err(usage.into()),
+        }
+    }
+    Ok((lighthouse, runs))
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let lighthouse = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        [] => false,
-        ["--lighthouse"] => true,
-        _ => return Err("usage: compare-tool [--lighthouse]".into()),
-    };
+    let (lighthouse, runs) = parse_args(std::env::args().skip(1))?;
     let read = |file| fs::read_to_string(file).map_err(|e| format!("{file}: {e}"));
     let (text_a, text_b) = (read("sitea.md")?, read("siteb.md")?);
     let (urls_a, urls_b) = (parse_urls(&text_a), parse_urls(&text_b));
@@ -113,7 +122,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         } else {
             format!("{} → {}", path(a), path(b))
         };
-        let [time_a, time_b] = compare(a, b, lighthouse);
+        let [time_a, time_b] = compare(a, b, lighthouse, runs);
         let line = row(&label, time_a, time_b);
         print!("{line}");
         table += &line;
@@ -138,7 +147,19 @@ mod tests {
     #[test]
     fn median_ignores_outliers() {
         assert_eq!(median(vec![900.0, 20.0, 22.0, 21.0, 19.0]), Some(21.0));
+        assert_eq!(median(vec![30.0, 20.0]), Some(25.0));
         assert_eq!(median(vec![]), None);
+    }
+
+    #[test]
+    fn parses_args() {
+        let parse = |s: &str| parse_args(s.split_whitespace().map(String::from));
+        assert_eq!(parse(""), Ok((false, 1)));
+        assert_eq!(parse("--lighthouse"), Ok((true, 1)));
+        assert_eq!(parse("--runs 5 --lighthouse"), Ok((true, 5)));
+        for bad in ["--runs", "--runs 0", "--runs x", "--bogus"] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
