@@ -28,6 +28,27 @@ fn load_time(url: &str) -> Result<f64, Box<dyn Error>> {
     Ok(String::from_utf8(out.stdout)?.parse::<f64>()? * 1000.0)
 }
 
+/// Median of 5 for each URL, alternating so load on the machine affects both sites equally.
+fn compare(a: &str, b: &str) -> [Option<f64>; 2] {
+    let urls = [a, b];
+    // Untimed first request: a cold cache would otherwise swamp the real difference.
+    let ok = urls.map(|u| load_time(u).inspect_err(|e| eprintln!("{u}: {e}")).is_ok());
+    let mut times = [vec![], vec![]];
+    for _ in 0..5 {
+        for i in 0..2 {
+            if ok[i] {
+                times[i].extend(load_time(urls[i]).inspect_err(|e| eprintln!("{}: {e}", urls[i])));
+            }
+        }
+    }
+    times.map(median)
+}
+
+fn median(mut times: Vec<f64>) -> Option<f64> {
+    times.sort_by(f64::total_cmp);
+    times.get(times.len() / 2).copied()
+}
+
 fn row(label: &str, a: Option<f64>, b: Option<f64>) -> String {
     let ms = |t: Option<f64>| t.map_or("error".into(), |t| format!("{t:.0}ms"));
     let (diff, percent) = match (a, b) {
@@ -53,7 +74,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         .into());
     }
 
-    let time = |url| load_time(url).inspect_err(|e| eprintln!("{url}: {e}")).ok();
     let mut table = String::from(
         "| url | site a | site b | difference | percentage |\n|---|---|---|---|---|\n",
     );
@@ -64,7 +84,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         } else {
             format!("{} → {}", path(a), path(b))
         };
-        let line = row(&label, time(a), time(b));
+        let [time_a, time_b] = compare(a, b);
+        let line = row(&label, time_a, time_b);
         print!("{line}");
         table += &line;
     }
@@ -82,6 +103,12 @@ mod tests {
         assert_eq!(parse_urls(text), ["https://a.com/x", "http://a.com/y", "https://a.com/z"]);
         assert_eq!(path("https://a.com/x/y"), "/x/y");
         assert_eq!(path("https://a.com"), "/");
+    }
+
+    #[test]
+    fn median_ignores_outliers() {
+        assert_eq!(median(vec![900.0, 20.0, 22.0, 21.0, 19.0]), Some(21.0));
+        assert_eq!(median(vec![]), None);
     }
 
     #[test]
