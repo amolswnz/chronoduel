@@ -1,4 +1,12 @@
-use std::{error::Error, fs, process::Command};
+use std::{
+    env,
+    error::Error,
+    fs,
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    thread::sleep,
+    time::Duration,
+};
 
 /// First http(s) URL on each line, so plain lines, bullets and markdown links all work.
 fn parse_urls(text: &str) -> Vec<&str> {
@@ -28,11 +36,56 @@ fn load_time(url: &str) -> Result<f64, Box<dyn Error>> {
     Ok(String::from_utf8(out.stdout)?.parse::<f64>()? * 1000.0)
 }
 
+/// One headless Chrome shared by every Lighthouse run; closed when dropped.
+struct Chrome {
+    process: Child,
+    profile: PathBuf,
+    port: String,
+}
+
+impl Chrome {
+    fn start() -> Result<Self, Box<dyn Error>> {
+        // shortcut: default path is macOS only, set CHROME_PATH elsewhere.
+        let path = env::var("CHROME_PATH").unwrap_or_else(|_| {
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".into()
+        });
+        let profile = env::temp_dir().join(format!("compare-tool-{}", std::process::id()));
+        let process = Command::new(&path)
+            .args(["--headless=new", "--remote-debugging-port=0", "--no-first-run"])
+            .arg(format!("--user-data-dir={}", profile.display()))
+            .arg("about:blank")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("{path}: {e}"))?;
+        let mut chrome = Chrome { process, profile, port: String::new() };
+        // Chrome picks a free port and writes it to this file once it is ready.
+        for _ in 0..100 {
+            let file = fs::read_to_string(chrome.profile.join("DevToolsActivePort"));
+            if let Some((port, _)) = file.unwrap_or_default().split_once('\n') {
+                chrome.port = port.into();
+                return Ok(chrome);
+            }
+            sleep(Duration::from_millis(100));
+        }
+        Err("Chrome did not start within 10s".into())
+    }
+}
+
+impl Drop for Chrome {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+        let _ = fs::remove_dir_all(&self.profile);
+    }
+}
+
 /// Largest Contentful Paint in ms, from Lighthouse's desktop preset in headless Chrome.
-fn lighthouse_lcp(url: &str) -> Result<f64, Box<dyn Error>> {
+fn lighthouse_lcp(url: &str, chrome: &Chrome) -> Result<f64, Box<dyn Error>> {
     let out = Command::new("npx")
         .args(["--yes", "lighthouse@13", url, "--quiet", "--output=json", "--preset=desktop"])
-        .args(["--only-audits=largest-contentful-paint", "--chrome-flags=--headless=new"])
+        .args(["--only-audits=largest-contentful-paint", "--disable-full-page-screenshot"])
+        .arg(format!("--port={}", chrome.port))
         .output()?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().into());
@@ -48,8 +101,8 @@ fn parse_lcp(report: &[u8]) -> Result<f64, Box<dyn Error>> {
 }
 
 /// Median of `runs` per URL, alternating so load on the machine affects both sites equally.
-fn compare(a: &str, b: &str, lighthouse: bool, runs: usize) -> [Option<f64>; 2] {
-    let measure = if lighthouse { lighthouse_lcp } else { load_time };
+fn compare(a: &str, b: &str, chrome: Option<&Chrome>, runs: usize) -> [Option<f64>; 2] {
+    let measure = |url| chrome.map_or_else(|| load_time(url), |c| lighthouse_lcp(url, c));
     let urls = [a, b];
     // Untimed first request: a cold cache would otherwise swamp the real difference.
     let ok = urls.map(|u| load_time(u).inspect_err(|e| eprintln!("{u}: {e}")).is_ok());
@@ -99,7 +152,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<(bool, usize), S
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let (lighthouse, runs) = parse_args(std::env::args().skip(1))?;
+    let (lighthouse, runs) = parse_args(env::args().skip(1))?;
     let read = |file| fs::read_to_string(file).map_err(|e| format!("{file}: {e}"));
     let (text_a, text_b) = (read("sitea.md")?, read("siteb.md")?);
     let (urls_a, urls_b) = (parse_urls(&text_a), parse_urls(&text_b));
@@ -112,6 +165,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .into());
     }
 
+    let chrome = if lighthouse { Some(Chrome::start()?) } else { None };
     let mut table = String::from(
         "| url | site a | site b | difference | percentage |\n|---|---|---|---|---|\n",
     );
@@ -122,7 +176,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         } else {
             format!("{} → {}", path(a), path(b))
         };
-        let [time_a, time_b] = compare(a, b, lighthouse, runs);
+        let [time_a, time_b] = compare(a, b, chrome.as_ref(), runs);
         let line = row(&label, time_a, time_b);
         print!("{line}");
         table += &line;
