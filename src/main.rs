@@ -49,7 +49,7 @@ impl Chrome {
         let path = env::var("CHROME_PATH").unwrap_or_else(|_| {
             "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".into()
         });
-        let profile = env::temp_dir().join(format!("compare-tool-{}", std::process::id()));
+        let profile = env::temp_dir().join(format!("chronoduel-{}", std::process::id()));
         let process = Command::new(&path)
             .args(["--headless=new", "--remote-debugging-port=0", "--no-first-run"])
             .arg(format!("--user-data-dir={}", profile.display()))
@@ -251,7 +251,7 @@ enum Mode {
 }
 
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<(Mode, usize), String> {
-    let usage = "usage: compare-tool [--fast | --lighthouse] [--runs N]   (N is 1 or more, default 1)";
+    let usage = "usage: chronoduel [--fast | --lighthouse] [--runs N] | --version   (N is 1 or more, default 1)";
     let (mut mode, mut runs) = (Mode::Html, 1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -267,6 +267,10 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<(Mode, usize), S
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    if env::args().skip(1).any(|arg| arg == "--version") {
+        println!("chronoduel {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     let (mode, runs) = parse_args(env::args().skip(1))?;
     let read = |file| fs::read_to_string(file).map_err(|e| format!("{file}: {e}"));
     let (text_a, text_b) = (read("sitea.md")?, read("siteb.md")?);
